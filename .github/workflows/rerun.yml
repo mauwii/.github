@@ -1,0 +1,75 @@
+name: Rerun
+
+# When the hosted pool is starved (macOS arm64 above all), GitHub cancels a job after
+# 15 minutes in the queue; that limit cannot be raised, so rerun the run instead.
+#
+# Call it from a workflow that runs when the watched workflows complete:
+#
+#   on:
+#     # safe: no checkout, no artifacts; the fork-controlled branch name only goes through env
+#     workflow_run: # zizmor: ignore[dangerous-triggers]
+#       workflows: [CI]
+#       types: [completed]
+#   permissions: {}
+#   jobs:
+#     rerun:
+#       permissions:
+#         actions: write # to rerun
+#         checks: read # to read the annotations of the jobs
+#       uses: mauwii/.github/.github/workflows/rerun.yml@<sha> # vX.Y.Z
+on:
+  workflow_call:
+    inputs:
+      max-attempts:
+        description: Rerun while the attempt of the run is below this number.
+        type: number
+        default: 5
+      rerun-superseded-pushes:
+        description: >-
+          Rerun runs of other events than pull requests also when a newer run exists;
+          only safe when each commit has its own concurrency group, or none.
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: rerun jobs that got no runner
+    if: >-
+      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
+      && github.event.workflow_run.run_attempt < inputs.max-attempts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # to rerun
+      checks: read # to read the annotations of the jobs
+    steps:
+      - name: Rerun the failed jobs if one got no runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          SUPERSEDED: ${{ inputs.rerun-superseded-pushes }}
+        run: |
+          # a rerun of a superseded PR run would cancel the newer run of its concurrency group;
+          # the input declares that the other events give each commit its own group
+          case "$EVENT" in pull_request*) superseded_ok=false ;; *) superseded_ok=$SUPERSEDED ;; esac
+          if [ "$superseded_ok" != true ]; then
+            latest=$(gh run list --workflow "$WORKFLOW" --branch "$BRANCH" --event "$EVENT" \
+              --limit 1 --json databaseId --jq '.[0].databaseId')
+            [ "$latest" = "$RUN" ] || exit 0
+          fi
+          for job in $(gh api "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" \
+              --paginate --jq '.jobs[] | select(.conclusion == "cancelled") | .id'); do
+            if grep -q 'was not acquired by Runner' \
+                <<<"$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')"; then
+              echo "job $job got no runner, rerunning run $RUN"
+              gh run rerun "$RUN" --failed
+              exit 0
+            fi
+          done
